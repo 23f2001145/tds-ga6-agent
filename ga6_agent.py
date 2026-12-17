@@ -9,15 +9,16 @@ import requests
 from google import genai
 from google.genai import types
 
-EMAIL = "23f2001145@ds.study.iitm.ac.in"
+EMAIL = os.environ.get("GA6_EMAIL", "23f2001145@ds.study.iitm.ac.in")
 QUESTION_ID = "q-night-chart-server"
 BASE_URL = os.environ.get("BASE_URL", "https://exam.sanand.workers.dev")
-GITHUB_OWNER = "23f2001145"
-GITHUB_REPO = "tds-ga6-chart"
+GITHUB_OWNER = os.environ.get("GITHUB_OWNER", "23f2001145")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "tds-ga6-chart")
 
 QUIZ_SIGN = os.environ.get("GA6_QUIZ_SIGN", "")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 EXPECTED_KEYS = [f"D{i:02d}" for i in range(1, 13)]
@@ -52,6 +53,7 @@ def scrub_secrets(text: str) -> str:
 
 
 def gh(resp: requests.Response) -> dict:
+    """Raise on any GitHub API error so a failed step never produces a bad commit."""
     resp.raise_for_status()
     return resp.json()
 
@@ -76,18 +78,15 @@ def github_commit_files(files_dict: dict, commit_msg: str) -> str:
     else:
         r_repo.raise_for_status()
 
-    ref = gh(requests.get(f"{api}/git/ref/heads/main", headers=headers, timeout=15))
-    base_sha = ref["object"]["sha"]
-    commit_data = gh(requests.get(f"{api}/git/commits/{base_sha}", headers=headers, timeout=15))
-    base_tree = commit_data["tree"]["sha"]
+    base_sha = gh(requests.get(f"{api}/git/ref/heads/main", headers=headers, timeout=15))["object"]["sha"]
+    base_tree = gh(requests.get(f"{api}/git/commits/{base_sha}", headers=headers, timeout=15))["tree"]["sha"]
 
     tree_items = []
     for path, content in files_dict.items():
-        clean_content = scrub_secrets(content)
         blob = gh(requests.post(
             f"{api}/git/blobs",
             headers=headers,
-            json={"content": clean_content, "encoding": "utf-8"},
+            json={"content": scrub_secrets(content), "encoding": "utf-8"},
             timeout=15,
         ))
         tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
@@ -98,15 +97,14 @@ def github_commit_files(files_dict: dict, commit_msg: str) -> str:
         json={"base_tree": base_tree, "tree": tree_items},
         timeout=15,
     ))
-
     new_commit = gh(requests.post(
         f"{api}/git/commits",
         headers=headers,
         json={"message": commit_msg, "tree": new_tree["sha"], "parents": [base_sha]},
         timeout=15,
     ))
-
     commit_sha = new_commit["sha"]
+
     gh(requests.patch(
         f"{api}/git/refs/heads/main",
         headers=headers,
@@ -116,10 +114,22 @@ def github_commit_files(files_dict: dict, commit_msg: str) -> str:
     return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/blob/{commit_sha}/report.json"
 
 
-def parse_int_safe(val) -> int:
-    if isinstance(val, str):
-        val = val.replace(",", "").replace("$", "").strip()
-    return int(round(float(val)))
+def to_int(val) -> int:
+    cleaned = str(val).replace(",", "").replace("$", "").strip()
+    return int(round(float(cleaned)))
+
+
+def validate_report(report: dict) -> None:
+    """Refuse to commit or submit anything incomplete or malformed."""
+    if not re.fullmatch(r"[a-f0-9]{16,32}", str(report.get("assignment", ""))):
+        raise ValueError(f"assignment ID missing or malformed: {report.get('assignment')!r}")
+    values = report.get("values", {})
+    missing = [k for k in EXPECTED_KEYS if k not in values]
+    if missing:
+        raise ValueError(f"missing keys: {missing}")
+    for k in EXPECTED_KEYS:
+        if not isinstance(values[k], int):
+            raise ValueError(f"{k} is not an integer: {values[k]!r}")
 
 
 def try_direct_extract(html_text: str) -> dict | None:
@@ -130,66 +140,60 @@ def try_direct_extract(html_text: str) -> dict | None:
 
     pairs = re.findall(r'["\']?(D\d{2})["\']?\s*:\s*["\']?\$?([\d,]+(?:\.\d+)?)["\']?', html_text)
     if assignment_match and pairs:
-        values = {k: parse_int_safe(v) for k, v in pairs}
+        values = {k: to_int(v) for k, v in pairs}
         if all(k in values for k in EXPECTED_KEYS):
-            ordered = {k: values[k] for k in EXPECTED_KEYS}
-            return {"assignment": assignment_match.group(1), "values": ordered}
+            report = {
+                "assignment": assignment_match.group(1),
+                "values": {k: values[k] for k in EXPECTED_KEYS},
+            }
+            validate_report(report)
+            return report
     return None
 
 
-def solve_chart_html(html_text: str) -> tuple[dict, str]:
-    """Extracts exact assignment ID and whole-dollar integer revenue values from /questionData."""
-    parsed = try_direct_extract(html_text)
-    method = "direct_regex"
+def extract_report(html_text: str) -> tuple[dict, str]:
+    """Regex-first extraction with Gemini fallback, null guard, and strict validation."""
+    report = try_direct_extract(html_text)
+    if report:
+        return report, "direct_regex"
 
-    if not parsed:
-        method = "gemini_exact"
-        prompt = (
-            "You are given the HTML/SVG/JS source of an interactive chart page for 'The chart without a CSV'.\n"
-            "Extract:\n"
-            "1. The exact `assignment` ID string shown on the chart.\n"
-            "2. Every date code from D01 to D12 mapped to its EXACT whole-dollar integer revenue.\n\n"
-            "CRITICAL: Do NOT round values to Y-axis gridlines or tick marks (like multiples of 25000 or 50000). "
-            "Read the exact underlying numeric values from inline JavaScript data arrays, JSON blobs, SVG data-* attributes, "
-            "or tooltip text. Return ONLY valid JSON with keys `assignment` (string) and `values` (object mapping D01..D12 to integers). "
-            "No markdown fences, no commentary.\n\n"
-            f"CHART SOURCE:\n{html_text[:120000]}"
-        )
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.0),
-        )
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip(), flags=re.DOTALL).strip()
-        raw_obj = json.loads(raw)
-        clean_values = {str(k): parse_int_safe(v) for k, v in raw_obj["values"].items()}
-        if not all(k in clean_values for k in EXPECTED_KEYS):
-            missing = [k for k in EXPECTED_KEYS if k not in clean_values]
-            raise ValueError(f"Extraction missing required keys: {missing}")
-        parsed = {
-            "assignment": str(raw_obj["assignment"]).strip(),
-            "values": {k: clean_values[k] for k in EXPECTED_KEYS},
-        }
+    if client is None:
+        raise RuntimeError("no Gemini client configured")
 
-    extract_txt = (
-        f"# Reproducible Extraction — The Chart Without a CSV\n"
-        f"# Method: {method}\n"
-        f"# Assignment: {parsed['assignment']}\n"
-        f"# Points extracted: {len(parsed['values'])}\n\n"
-        f"1. Fetch `/questionData` using environment-configured session credentials.\n"
-        f"2. Attempt deterministic regex extraction of `assignment` and `D01`–`D12` numeric series from embedded JSON/JS.\n"
-        f"3. Fall back to Gemini structured parsing with strict exact-value instructions and comma/currency stripping.\n"
-        f"4. Verify all 12 keys (D01–D12) are present before committing `report.json`, `README.md`, and `extract.txt` atomically.\n"
+    prompt = (
+        "You are given the HTML/SVG/JS source of a chart page for 'The chart without a CSV'.\n"
+        "Return ONLY a JSON object with keys `assignment` (string, the hex ID shown on the chart) "
+        "and `values` (object mapping D01..D12 to EXACT whole-number integers read from the page's own data). "
+        "CRITICAL: Do NOT round values to Y-axis gridlines or tick marks (like multiples of 25000 or 50000). "
+        "If a value cannot be read exactly from the source, use null for it. "
+        "No markdown fences, no commentary.\n\n"
+        f"CHART SOURCE:\n{html_text[:120000]}"
     )
-    return parsed, extract_txt
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.0),
+    )
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip(), flags=re.DOTALL).strip()
+    parsed = json.loads(raw)
+    values = {str(k): (to_int(v) if v is not None else None) for k, v in parsed.get("values", {}).items()}
+    if any(values.get(k) is None for k in EXPECTED_KEYS):
+        raise ValueError("some values could not be read exactly (returned null); not submitting")
+
+    report = {
+        "assignment": str(parsed.get("assignment", "")).strip(),
+        "values": {k: values[k] for k in EXPECTED_KEYS},
+    }
+    validate_report(report)
+    return report, f"gemini ({GEMINI_MODEL})"
 
 
 def run_ga6_loop():
-    if not QUIZ_SIGN or not GITHUB_TOKEN or not client:
+    if not (QUIZ_SIGN and GITHUB_TOKEN and client):
         print("[GA6] Missing GA6_QUIZ_SIGN, GITHUB_TOKEN, or GEMINI_API_KEY.", flush=True)
         return
 
-    print("[GA6] Watcher online. Polling /night-chart-status every 30s...", flush=True)
+    print(f"[GA6] Watcher online (model={GEMINI_MODEL}). Polling /night-chart-status every 30s...", flush=True)
     params = urllib.parse.urlencode({"email": EMAIL, "quizSign": QUIZ_SIGN, "questionId": QUESTION_ID})
     attempts_for_window = 0
     last_deadline = None
@@ -208,30 +212,42 @@ def run_ga6_loop():
                     attempts_for_window += 1
                     print(f"[GA6] CHART OPEN! Attempt {attempts_for_window}/3. Deadline: {deadline}", flush=True)
                     q_resp = requests.get(f"{BASE_URL}/questionData?{params}", timeout=20)
-                    if q_resp.ok:
-                        report_obj, extract_txt = solve_chart_html(q_resp.text)
-                        readme = (
-                            f"# The Chart Without a CSV\n\n"
-                            f"- **Assignment:** `{report_obj['assignment']}`\n"
-                            f"- **Data Points Extracted:** {len(report_obj['values'])}\n"
-                        )
-                        permalink = github_commit_files(
-                            {
-                                "report.json": json.dumps(report_obj, indent=2),
-                                "README.md": readme,
-                                "extract.txt": extract_txt,
-                            },
-                            f"Add report.json for {report_obj['assignment']}",
-                        )
-                        print(f"[GA6] Committed permalink: {permalink}", flush=True)
-                        sub = requests.post(
-                            f"{BASE_URL}/night-chart-submit",
-                            json={"email": EMAIL, "quizSign": QUIZ_SIGN, "url": permalink},
-                            timeout=20,
-                        )
-                        print(f"[GA6] Submit ({sub.status_code}): {sub.text}", flush=True)
+                    q_resp.raise_for_status()
+
+                    report, method = extract_report(q_resp.text)
+                    readme = (
+                        "# The Chart Without a CSV\n\n"
+                        f"- **Assignment:** `{report['assignment']}`\n"
+                        f"- **Data Points Extracted:** {len(report['values'])}\n"
+                        f"- **Method:** `{method}`\n"
+                    )
+                    extract_txt = (
+                        "# Reproducible Extraction — The Chart Without a CSV\n"
+                        f"# Method: {method}\n\n"
+                        "1. Fetch `/questionData` with environment-configured session credentials.\n"
+                        "2. Attempt deterministic regex extraction of `assignment` and `D01`–`D12` numeric series.\n"
+                        "3. Fall back to Gemini structured parsing with strict exact-value instructions and null guard.\n"
+                        "4. Validate hex `assignment` ID and all 12 integer keys (D01–D12) before committing.\n"
+                        "5. Commit `report.json`, `README.md`, and `extract.txt` atomically and submit the commit permalink.\n"
+                    )
+                    permalink = github_commit_files(
+                        {
+                            "report.json": json.dumps(report, indent=2),
+                            "README.md": readme,
+                            "extract.txt": extract_txt,
+                        },
+                        f"Add report.json for {report['assignment']}",
+                    )
+                    print(f"[GA6] Committed ({method}): {permalink}", flush=True)
+
+                    sub = requests.post(
+                        f"{BASE_URL}/night-chart-submit",
+                        json={"email": EMAIL, "quizSign": QUIZ_SIGN, "url": permalink},
+                        timeout=20,
+                    )
+                    print(f"[GA6] Submit ({sub.status_code}): {sub.text}", flush=True)
         except Exception as e:
-            print(f"[GA6] Poll error: {e}", flush=True)
+            print(f"[GA6] Error: {e}", flush=True)
 
         time.sleep(30)
 
