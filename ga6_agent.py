@@ -107,33 +107,60 @@ def github_commit_files(files_dict: dict, commit_msg: str) -> str:
     return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/blob/{commit_sha}/report.json"
 
 
+def try_direct_extract(html_text: str) -> dict | None:
+    """Attempts deterministic regex extraction of assignment ID and D01..D12 values."""
+    assignment_match = re.search(r'["\']assignment["\']\s*:\s*["\']([a-f0-9]{16,32})["\']', html_text, re.I)
+    if not assignment_match:
+        assignment_match = re.search(r'assignment["\']?\s*[:=]\s*["\']?([a-f0-9]{16,32})', html_text, re.I)
+
+    # Match explicit JSON/JS object mappings like "D01": 64592
+    pairs = re.findall(r'["\']?(D\d{2})["\']?\s*:\s*(\d+(?:\.\d+)?)', html_text)
+    if assignment_match and len(pairs) >= 10:
+        values = {k: int(round(float(v))) for k, v in pairs}
+        return {"assignment": assignment_match.group(1), "values": values}
+    return None
+
+
 def solve_chart_html(html_text: str) -> tuple[dict, str]:
-    """Extracts assignment ID and whole-dollar integer revenue values from /questionData."""
-    prompt = (
-        "You are given the HTML/SVG/JS source of an interactive chart page for 'The chart without a CSV'.\n"
-        "Extract:\n"
-        "1. The exact `assignment` ID string shown on the chart.\n"
-        "2. Every date code (e.g., D01, D02, ...) mapped to its exact whole-dollar integer revenue.\n"
-        "Carefully inspect inline scripts, SVG coordinates/attributes, data-* attributes, tooltips, and axis scales.\n"
-        "Return ONLY valid JSON with keys `assignment` (string) and `values` (object mapping date codes to integers). "
-        "No markdown fences, no commentary.\n\n"
-        f"CHART SOURCE:\n{html_text[:120000]}"
-    )
-    resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.0),
-    )
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip(), flags=re.DOTALL).strip()
-    parsed = json.loads(raw)
-    parsed["values"] = {str(k): int(round(float(v))) for k, v in parsed["values"].items()}
+    """Extracts exact assignment ID and whole-dollar integer revenue values from /questionData."""
+    parsed = try_direct_extract(html_text)
+    method = "direct_regex"
+
+    if not parsed:
+        method = "gemini_exact"
+        prompt = (
+            "You are given the HTML/SVG/JS source of an interactive chart page for 'The chart without a CSV'.\n"
+            "Extract:\n"
+            "1. The exact `assignment` ID string shown on the chart.\n"
+            "2. Every date code (e.g., D01, D02, ...) mapped to its EXACT whole-dollar integer revenue.\n\n"
+            "CRITICAL: Do NOT round values to Y-axis gridlines or tick marks (like multiples of 25000 or 50000). "
+            "Read the exact underlying numeric values from inline JavaScript data arrays, JSON blobs, SVG data-* attributes, "
+            "title/tooltip text, or by precisely interpolating SVG coordinates against the axis scale.\n"
+            "Return ONLY valid JSON with keys `assignment` (string) and `values` (object mapping date codes to integers). "
+            "No markdown fences, no commentary.\n\n"
+            f"CHART SOURCE:\n{html_text[:120000]}"
+        )
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip(), flags=re.DOTALL).strip()
+        parsed = json.loads(raw)
+        parsed["values"] = {str(k): int(round(float(v))) for k, v in parsed["values"].items()}
 
     extract_txt = (
-        "# Reproducible Extraction Instructions — The Chart Without a CSV\n\n"
-        "1. Authenticate to the GA6 chart endpoint using session credentials stored in environment variables.\n"
-        "2. Fetch the interactive chart HTML/SVG/JS payload from `/questionData`.\n"
-        "3. Parse the chart's `assignment` identifier and decode each date code (D01, D02, ...) from the rendered SVG/script data series into whole-dollar integers.\n"
-        "4. Write `report.json`, `README.md`, and `extract.txt` in a single atomic Git commit and submit the commit permalink.\n"
+        f"# Reproducible Extraction — The Chart Without a CSV\n"
+        f"# Method: {method}\n"
+        f"# Assignment: {parsed['assignment']}\n"
+        f"# Points extracted: {len(parsed['values'])}\n\n"
+        f"## Procedure\n"
+        f"1. Fetch `/questionData` using environment-configured session credentials.\n"
+        f"2. Attempt deterministic extraction of `assignment` and `Dxx` numeric series from embedded JSON/JS.\n"
+        f"3. Fall back to LLM coordinate/data parsing if values are only encoded in SVG/script geometry.\n"
+        f"4. Commit `report.json`, `README.md`, and `extract.txt` atomically and submit the commit permalink.\n\n"
+        f"## Scrubbed Source Snippet\n"
+        f"{scrub_secrets(html_text[:15000])}\n"
     )
     return parsed, extract_txt
 
