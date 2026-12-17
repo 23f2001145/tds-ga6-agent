@@ -11,7 +11,7 @@ from google.genai import types
 
 EMAIL = "23f2001145@ds.study.iitm.ac.in"
 QUESTION_ID = "q-night-chart-server"
-BASE_URL = "https://exam.sanand.workers.dev"
+BASE_URL = os.environ.get("BASE_URL", "https://exam.sanand.workers.dev")
 GITHUB_OWNER = "23f2001145"
 GITHUB_REPO = "tds-ga6-chart"
 
@@ -20,6 +20,7 @@ GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+EXPECTED_KEYS = [f"D{i:02d}" for i in range(1, 13)]
 
 
 class _Health(BaseHTTPRequestHandler):
@@ -45,12 +46,18 @@ def scrub_secrets(text: str) -> str:
         if secret:
             text = text.replace(secret, "[REDACTED]")
     text = re.sub(r"v2\.\d+\.[A-Za-z0-9+/=%_-]+", "[REDACTED_SIGN]", text)
+    text = re.sub(r"gh[pousr]_[A-Za-z0-9_]+", "[REDACTED_TOKEN]", text)
     text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", text)
     return text
 
 
+def gh(resp: requests.Response) -> dict:
+    resp.raise_for_status()
+    return resp.json()
+
+
 def github_commit_files(files_dict: dict, commit_msg: str) -> str:
-    """Atomically commits files to main and returns the exact commit blob permalink."""
+    """Atomically commits files to main with strict error checking and returns the commit permalink."""
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -59,52 +66,60 @@ def github_commit_files(files_dict: dict, commit_msg: str) -> str:
 
     r_repo = requests.get(api, headers=headers, timeout=15)
     if r_repo.status_code == 404:
-        requests.post(
+        gh(requests.post(
             "https://api.github.com/user/repos",
             headers=headers,
             json={"name": GITHUB_REPO, "private": False, "auto_init": True},
             timeout=15,
-        )
+        ))
         time.sleep(2)
+    else:
+        r_repo.raise_for_status()
 
-    ref = requests.get(f"{api}/git/ref/heads/main", headers=headers, timeout=15).json()
+    ref = gh(requests.get(f"{api}/git/ref/heads/main", headers=headers, timeout=15))
     base_sha = ref["object"]["sha"]
-    commit_data = requests.get(f"{api}/git/commits/{base_sha}", headers=headers, timeout=15).json()
+    commit_data = gh(requests.get(f"{api}/git/commits/{base_sha}", headers=headers, timeout=15))
     base_tree = commit_data["tree"]["sha"]
 
     tree_items = []
     for path, content in files_dict.items():
         clean_content = scrub_secrets(content)
-        blob = requests.post(
+        blob = gh(requests.post(
             f"{api}/git/blobs",
             headers=headers,
             json={"content": clean_content, "encoding": "utf-8"},
             timeout=15,
-        ).json()
+        ))
         tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
 
-    new_tree = requests.post(
+    new_tree = gh(requests.post(
         f"{api}/git/trees",
         headers=headers,
         json={"base_tree": base_tree, "tree": tree_items},
         timeout=15,
-    ).json()
+    ))
 
-    new_commit = requests.post(
+    new_commit = gh(requests.post(
         f"{api}/git/commits",
         headers=headers,
         json={"message": commit_msg, "tree": new_tree["sha"], "parents": [base_sha]},
         timeout=15,
-    ).json()
+    ))
 
     commit_sha = new_commit["sha"]
-    requests.patch(
+    gh(requests.patch(
         f"{api}/git/refs/heads/main",
         headers=headers,
         json={"sha": commit_sha},
         timeout=15,
-    )
+    ))
     return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/blob/{commit_sha}/report.json"
+
+
+def parse_int_safe(val) -> int:
+    if isinstance(val, str):
+        val = val.replace(",", "").replace("$", "").strip()
+    return int(round(float(val)))
 
 
 def try_direct_extract(html_text: str) -> dict | None:
@@ -113,11 +128,12 @@ def try_direct_extract(html_text: str) -> dict | None:
     if not assignment_match:
         assignment_match = re.search(r'assignment["\']?\s*[:=]\s*["\']?([a-f0-9]{16,32})', html_text, re.I)
 
-    # Match explicit JSON/JS object mappings like "D01": 64592
-    pairs = re.findall(r'["\']?(D\d{2})["\']?\s*:\s*(\d+(?:\.\d+)?)', html_text)
-    if assignment_match and len(pairs) >= 10:
-        values = {k: int(round(float(v))) for k, v in pairs}
-        return {"assignment": assignment_match.group(1), "values": values}
+    pairs = re.findall(r'["\']?(D\d{2})["\']?\s*:\s*["\']?\$?([\d,]+(?:\.\d+)?)["\']?', html_text)
+    if assignment_match and pairs:
+        values = {k: parse_int_safe(v) for k, v in pairs}
+        if all(k in values for k in EXPECTED_KEYS):
+            ordered = {k: values[k] for k in EXPECTED_KEYS}
+            return {"assignment": assignment_match.group(1), "values": ordered}
     return None
 
 
@@ -132,11 +148,10 @@ def solve_chart_html(html_text: str) -> tuple[dict, str]:
             "You are given the HTML/SVG/JS source of an interactive chart page for 'The chart without a CSV'.\n"
             "Extract:\n"
             "1. The exact `assignment` ID string shown on the chart.\n"
-            "2. Every date code (e.g., D01, D02, ...) mapped to its EXACT whole-dollar integer revenue.\n\n"
+            "2. Every date code from D01 to D12 mapped to its EXACT whole-dollar integer revenue.\n\n"
             "CRITICAL: Do NOT round values to Y-axis gridlines or tick marks (like multiples of 25000 or 50000). "
             "Read the exact underlying numeric values from inline JavaScript data arrays, JSON blobs, SVG data-* attributes, "
-            "title/tooltip text, or by precisely interpolating SVG coordinates against the axis scale.\n"
-            "Return ONLY valid JSON with keys `assignment` (string) and `values` (object mapping date codes to integers). "
+            "or tooltip text. Return ONLY valid JSON with keys `assignment` (string) and `values` (object mapping D01..D12 to integers). "
             "No markdown fences, no commentary.\n\n"
             f"CHART SOURCE:\n{html_text[:120000]}"
         )
@@ -146,21 +161,25 @@ def solve_chart_html(html_text: str) -> tuple[dict, str]:
             config=types.GenerateContentConfig(temperature=0.0),
         )
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip(), flags=re.DOTALL).strip()
-        parsed = json.loads(raw)
-        parsed["values"] = {str(k): int(round(float(v))) for k, v in parsed["values"].items()}
+        raw_obj = json.loads(raw)
+        clean_values = {str(k): parse_int_safe(v) for k, v in raw_obj["values"].items()}
+        if not all(k in clean_values for k in EXPECTED_KEYS):
+            missing = [k for k in EXPECTED_KEYS if k not in clean_values]
+            raise ValueError(f"Extraction missing required keys: {missing}")
+        parsed = {
+            "assignment": str(raw_obj["assignment"]).strip(),
+            "values": {k: clean_values[k] for k in EXPECTED_KEYS},
+        }
 
     extract_txt = (
         f"# Reproducible Extraction — The Chart Without a CSV\n"
         f"# Method: {method}\n"
         f"# Assignment: {parsed['assignment']}\n"
         f"# Points extracted: {len(parsed['values'])}\n\n"
-        f"## Procedure\n"
         f"1. Fetch `/questionData` using environment-configured session credentials.\n"
-        f"2. Attempt deterministic extraction of `assignment` and `Dxx` numeric series from embedded JSON/JS.\n"
-        f"3. Fall back to LLM coordinate/data parsing if values are only encoded in SVG/script geometry.\n"
-        f"4. Commit `report.json`, `README.md`, and `extract.txt` atomically and submit the commit permalink.\n\n"
-        f"## Scrubbed Source Snippet\n"
-        f"{scrub_secrets(html_text[:15000])}\n"
+        f"2. Attempt deterministic regex extraction of `assignment` and `D01`–`D12` numeric series from embedded JSON/JS.\n"
+        f"3. Fall back to Gemini structured parsing with strict exact-value instructions and comma/currency stripping.\n"
+        f"4. Verify all 12 keys (D01–D12) are present before committing `report.json`, `README.md`, and `extract.txt` atomically.\n"
     )
     return parsed, extract_txt
 
